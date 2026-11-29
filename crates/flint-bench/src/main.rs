@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::Parser;
-use flint_bench::{report_csv, run, BenchConfig, Endpoint};
+use flint_bench::{prompt_lines, report_csv, run, BenchConfig, Endpoint};
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +23,9 @@ struct Args {
     /// Prompt. Repeat to cycle through several. Defaults are used when omitted.
     #[arg(long)]
     prompt: Vec<String>,
+    /// Prompt file. One prompt per line. Blank lines and `#` comments are ignored.
+    #[arg(long)]
+    prompt_file: Option<PathBuf>,
     /// `chat` or `completions`.
     #[arg(long, default_value = "chat")]
     endpoint: String,
@@ -52,30 +56,21 @@ struct Args {
     /// Write the CSV summary here.
     #[arg(long)]
     csv_out: Option<PathBuf>,
-    /// Label for the server's `--quant` mode, stored on the JSON report.
+    /// Weight-format label stored on the JSON report.
     ///
-    /// This client does not load weights. Start `flint serve` with the same
-    /// value (`none` or `int8`).
-    #[arg(long, value_enum, default_value = "none")]
-    quant: QuantKind,
-}
-
-/// Matches `flint serve --quant`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-enum QuantKind {
-    /// Full-precision weights.
-    None,
-    /// Per-channel symmetric INT8 weights.
-    Int8,
-}
-
-impl QuantKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Int8 => "int8",
-        }
-    }
+    /// This client does not load weights. Use the server's mode, for example
+    /// `none`, `int8`, `q8_0`, or `f16`.
+    #[arg(long, default_value = "none")]
+    quant: String,
+    /// Ask the server to keep sampling until `max_tokens`, past eos.
+    ///
+    /// Flint honors `ignore_eos`. vLLM and llama.cpp do too. Leave this off
+    /// when a run should stop on the model's end-of-sequence token.
+    #[arg(long, default_value_t = false)]
+    ignore_eos: bool,
+    /// Name stored on the JSON report, for example `flint-0.5b-bf16`.
+    #[arg(long, default_value = "")]
+    label: String,
 }
 
 #[tokio::main]
@@ -93,11 +88,16 @@ async fn run_cli() -> anyhow::Result<()> {
         "completions" => Endpoint::Completions,
         other => anyhow::bail!("unknown endpoint '{other}' (expected chat or completions)"),
     };
-    let prompts = if args.prompt.is_empty() {
-        default_prompts()
-    } else {
-        args.prompt
-    };
+    let mut prompts = Vec::new();
+    if let Some(path) = &args.prompt_file {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        prompts.extend(prompt_lines(&text));
+    }
+    prompts.extend(args.prompt);
+    if prompts.is_empty() {
+        prompts = default_prompts();
+    }
     let report = run(&BenchConfig {
         url: args.url,
         model: args.model,
@@ -110,7 +110,9 @@ async fn run_cli() -> anyhow::Result<()> {
         api_key: args.api_key,
         timeout: Duration::from_secs(args.timeout_secs),
         endpoint,
-        quant: args.quant.as_str().to_string(),
+        quant: args.quant,
+        ignore_eos: args.ignore_eos,
+        label: args.label,
     })
     .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);

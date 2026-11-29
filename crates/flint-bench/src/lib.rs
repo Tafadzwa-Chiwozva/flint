@@ -2,11 +2,16 @@
 //!
 //! Point it at Flint, vLLM, or llama.cpp server. Every target is measured
 //! through the same streaming protocol, so tokens per second, time to first
-//! token, and inter-token latency stay comparable when the GPU phase lands.
+//! token, and inter-token latency stay comparable.
 //!
 //! Inter-token latency is the gap between SSE events that carry text. The
 //! output-token count prefers `usage.completion_tokens` when the server sends
-//! it (Flint puts that on the final chunk) and otherwise counts text events.
+//! it (Flint puts that on the final chunk; the request asks other servers for
+//! the same field) and otherwise counts text events.
+//!
+//! Warmup requests run at the same concurrency as the measured section and are
+//! not included in the report. That gives CUDA-graph capture a full batch
+//! before the timer starts.
 
 #![deny(missing_docs)]
 
@@ -41,7 +46,7 @@ pub struct BenchConfig {
     pub concurrency: usize,
     /// Measured requests, after warmup.
     pub requests: usize,
-    /// Requests issued one at a time before the timer starts.
+    /// Unmeasured requests, issued at [`Self::concurrency`], before the timer.
     pub warmup: usize,
     /// `max_tokens` for every request.
     pub max_tokens: usize,
@@ -53,11 +58,15 @@ pub struct BenchConfig {
     pub timeout: Duration,
     /// Route to call.
     pub endpoint: Endpoint,
-    /// Weight quantization the server was started with.
+    /// Weight format the server was started with.
     ///
     /// The client does not quantize. The label is stored on the report so a
-    /// bench of `--quant none` and `--quant int8` stays distinguishable.
+    /// bench of `none`, `int8`, or a GGUF type such as `q8_0` stays distinguishable.
     pub quant: String,
+    /// When true, the body sets `ignore_eos` so generation runs to `max_tokens`.
+    pub ignore_eos: bool,
+    /// Free-form run name stored on the report. Empty when the caller omits it.
+    pub label: String,
 }
 
 /// One finished request.
@@ -113,6 +122,18 @@ pub struct Report {
     pub e2e_ms: Percentiles,
     /// Quantization label from [`BenchConfig::quant`].
     pub quant: String,
+    /// In-flight requests during the measured section.
+    pub concurrency: usize,
+    /// Generation cap sent on every request.
+    pub max_tokens: usize,
+    /// Sampling temperature sent on every request.
+    pub temperature: f32,
+    /// `chat` or `completions`.
+    pub endpoint: String,
+    /// Run name from [`BenchConfig::label`].
+    pub label: String,
+    /// Whether requests set `ignore_eos`.
+    pub ignore_eos: bool,
     /// Per-request samples, in completion order.
     pub samples: Vec<RequestSample>,
 }
@@ -177,6 +198,16 @@ impl SseDecoder {
     }
 }
 
+/// Prompt lines from a text file: trim, drop blanks, drop `#` comments.
+#[must_use]
+pub fn prompt_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect()
+}
+
 /// Run the benchmark.
 pub async fn run(config: &BenchConfig) -> anyhow::Result<Report> {
     if config.prompts.is_empty() {
@@ -190,41 +221,16 @@ pub async fn run(config: &BenchConfig) -> anyhow::Result<Report> {
         .build()
         .context("build http client")?;
     let url = endpoint_url(&config.url, config.endpoint);
-    for index in 0..config.warmup {
-        let prompt = &config.prompts[index % config.prompts.len()];
-        one_request(&client, &url, config, prompt, index)
+    if config.warmup > 0 {
+        collect(&client, &url, config, config.warmup)
             .await
-            .with_context(|| format!("warmup request {index}"))?;
+            .context("warmup")?;
     }
 
-    let prompts = Arc::new(config.prompts.clone());
-    let next = Arc::new(AtomicUsize::new(0));
     let wall_start = Instant::now();
-    let mut tasks = Vec::with_capacity(config.concurrency);
-    for _ in 0..config.concurrency {
-        let client = client.clone();
-        let url = url.clone();
-        let prompts = Arc::clone(&prompts);
-        let next = Arc::clone(&next);
-        let config = config.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut samples = Vec::new();
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= config.requests {
-                    break;
-                }
-                let prompt = prompts[index % prompts.len()].clone();
-                let sample = one_request(&client, &url, &config, &prompt, index).await?;
-                samples.push(sample);
-            }
-            Ok::<_, anyhow::Error>(samples)
-        }));
-    }
-    let mut samples = Vec::new();
-    for task in tasks {
-        samples.extend(task.await.context("bench worker panicked")??);
-    }
+    let samples = collect(&client, &url, config, config.requests)
+        .await
+        .context("measured requests")?;
     let wall_seconds = wall_start.elapsed().as_secs_f64();
     let output_tokens: usize = samples.iter().map(|sample| sample.output_tokens).sum();
     let ttft: Vec<f64> = samples.iter().map(|sample| sample.ttft_ms).collect();
@@ -249,8 +255,57 @@ pub async fn run(config: &BenchConfig) -> anyhow::Result<Report> {
         itl_ms: summarize(&itl),
         e2e_ms: summarize(&e2e).context("no end-to-end samples")?,
         quant: config.quant.clone(),
+        concurrency: config.concurrency,
+        max_tokens: config.max_tokens,
+        temperature: config.temperature,
+        endpoint: endpoint_name(config.endpoint).to_string(),
+        label: config.label.clone(),
+        ignore_eos: config.ignore_eos,
         samples,
     })
+}
+
+async fn collect(
+    client: &reqwest::Client,
+    url: &str,
+    config: &BenchConfig,
+    count: usize,
+) -> anyhow::Result<Vec<RequestSample>> {
+    let prompts = Arc::new(config.prompts.clone());
+    let next = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::with_capacity(config.concurrency);
+    for _ in 0..config.concurrency {
+        let client = client.clone();
+        let url = url.to_string();
+        let prompts = Arc::clone(&prompts);
+        let next = Arc::clone(&next);
+        let config = config.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut samples = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break;
+                }
+                let prompt = prompts[index % prompts.len()].clone();
+                let sample = one_request(&client, &url, &config, &prompt, index).await?;
+                samples.push(sample);
+            }
+            Ok::<_, anyhow::Error>(samples)
+        }));
+    }
+    let mut samples = Vec::new();
+    for task in tasks {
+        samples.extend(task.await.context("bench worker panicked")??);
+    }
+    Ok(samples)
+}
+
+fn endpoint_name(endpoint: Endpoint) -> &'static str {
+    match endpoint {
+        Endpoint::Chat => "chat",
+        Endpoint::Completions => "completions",
+    }
 }
 
 fn endpoint_url(base: &str, endpoint: Endpoint) -> String {
@@ -262,13 +317,14 @@ fn endpoint_url(base: &str, endpoint: Endpoint) -> String {
 }
 
 fn request_body(config: &BenchConfig, prompt: &str) -> Value {
-    match config.endpoint {
+    let mut body = match config.endpoint {
         Endpoint::Chat => json!({
             "model": config.model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": config.max_tokens,
             "temperature": config.temperature,
             "stream": true,
+            "stream_options": {"include_usage": true},
         }),
         Endpoint::Completions => json!({
             "model": config.model,
@@ -276,8 +332,13 @@ fn request_body(config: &BenchConfig, prompt: &str) -> Value {
             "max_tokens": config.max_tokens,
             "temperature": config.temperature,
             "stream": true,
+            "stream_options": {"include_usage": true},
         }),
+    };
+    if config.ignore_eos {
+        body["ignore_eos"] = json!(true);
     }
+    body
 }
 
 async fn one_request(
@@ -440,10 +501,55 @@ mod tests {
                 max: 2.0,
             },
             quant: "none".into(),
+            concurrency: 1,
+            max_tokens: 4,
+            temperature: 0.0,
+            endpoint: "completions".into(),
+            label: String::new(),
+            ignore_eos: false,
             samples: Vec::new(),
         };
         let csv = report_csv(&report);
         assert!(csv.contains("throughput_tok_s,2.0000"));
         assert!(csv.contains("ttft_ms,"));
+    }
+
+    #[test]
+    fn prompt_file_skips_comments_and_blanks() {
+        let prompts = prompt_lines("# note\n\nHello\n  The capital of France is  \n");
+        assert_eq!(
+            prompts,
+            vec!["Hello".to_string(), "The capital of France is".to_string()]
+        );
+    }
+
+    #[test]
+    fn body_requests_usage_and_optional_ignore_eos() {
+        let config = BenchConfig {
+            url: "http://127.0.0.1".into(),
+            model: "m".into(),
+            prompts: vec!["hi".into()],
+            concurrency: 1,
+            requests: 1,
+            warmup: 0,
+            max_tokens: 8,
+            temperature: 0.0,
+            api_key: None,
+            timeout: Duration::from_secs(1),
+            endpoint: Endpoint::Completions,
+            quant: "q8_0".into(),
+            ignore_eos: true,
+            label: "llamacpp-0.5b-q8_0".into(),
+        };
+        let body = request_body(&config, "hi");
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["ignore_eos"], true);
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["max_tokens"], 8);
+        let quiet = BenchConfig {
+            ignore_eos: false,
+            ..config
+        };
+        assert!(request_body(&quiet, "hi").get("ignore_eos").is_none());
     }
 }

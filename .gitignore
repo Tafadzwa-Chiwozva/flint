@@ -8,9 +8,13 @@
 
 # Python
 .venv
+.venv-compare
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# llama.cpp checkout and other local toolchains
+/third_party
 
 # Bench outputs
 /results

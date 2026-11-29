@@ -89,7 +89,13 @@ async fn chat_completions(
         .encode(&prompt)
         .map_err(|err| failure(StatusCode::BAD_REQUEST, err.to_string()))?;
     let prepared = fit_tokens(tokens, max_tokens, &state)?;
-    let submission = submit(&state, prepared, sampling, stop_list(body.stop))?;
+    let submission = submit(
+        &state,
+        prepared,
+        sampling,
+        stop_list(body.stop),
+        body.ignore_eos,
+    )?;
     let id = new_id("chatcmpl");
     let created = unix_secs();
     if body.stream {
@@ -117,7 +123,13 @@ async fn completions(
     let max_tokens = clamp_max_tokens(body.max_tokens, &state)?;
     let tokens = prompt_tokens(&state.codec, body.prompt)?;
     let prepared = fit_tokens(tokens, max_tokens, &state)?;
-    let submission = submit(&state, prepared, sampling, stop_list(body.stop))?;
+    let submission = submit(
+        &state,
+        prepared,
+        sampling,
+        stop_list(body.stop),
+        body.ignore_eos,
+    )?;
     let id = new_id("cmpl");
     let created = unix_secs();
     if body.stream {
@@ -137,10 +149,17 @@ fn submit(
     prepared: Prepared,
     sampling: SamplingParams,
     stop: Vec<String>,
+    ignore_eos: bool,
 ) -> Result<Submission, ApiFailure> {
     state
         .engine
-        .submit(prepared.tokens, sampling, prepared.max_tokens, stop)
+        .submit(
+            prepared.tokens,
+            sampling,
+            prepared.max_tokens,
+            stop,
+            ignore_eos,
+        )
         .map_err(|err| match err {
             SubmitError::Overloaded => {
                 failure(StatusCode::SERVICE_UNAVAILABLE, "server is overloaded")
@@ -595,6 +614,9 @@ struct ChatRequest {
     stop: Option<StopField>,
     #[serde(default)]
     n: Option<u32>,
+    /// When true, eos is an ordinary token and generation runs to `max_tokens`.
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 #[derive(Deserialize)]
@@ -638,6 +660,9 @@ struct CompletionRequest {
     stop: Option<StopField>,
     #[serde(default)]
     n: Option<u32>,
+    /// When true, eos is an ordinary token and generation runs to `max_tokens`.
+    #[serde(default)]
+    ignore_eos: bool,
 }
 
 #[derive(Deserialize)]
@@ -738,9 +763,13 @@ mod tests {
     }
 
     async fn spawn_server(num_blocks: usize) -> String {
+        spawn_server_with(num_blocks, Vec::new()).await
+    }
+
+    async fn spawn_server_with(num_blocks: usize, eos: Vec<u32>) -> String {
         let model = Box::new(ForcedModel {
             token: b'A' as u32,
-            eos: Vec::new(),
+            eos,
         });
         let codec: Arc<dyn TextCodec> = Arc::new(CharCodec);
         let (engine, _thread) = spawn(
@@ -927,5 +956,48 @@ mod tests {
             assert_eq!(value["choices"][0]["text"], "AA", "{value}");
             assert_eq!(value["choices"][0]["finish_reason"], "length");
         }
+    }
+
+    #[tokio::test]
+    async fn ignore_eos_runs_to_max_tokens() {
+        let base = spawn_server_with(8, vec![b'A' as u32]).await;
+        let client = client();
+        let stopped: Value = client
+            .post(format!("{base}/v1/completions"))
+            .json(&json!({
+                "model": "test-model",
+                "prompt": "Hi",
+                "max_tokens": 4,
+                "temperature": 0,
+                "stream_options": {"include_usage": true}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+        assert_eq!(stopped["choices"][0]["text"], "");
+        assert_eq!(stopped["usage"]["completion_tokens"], 1);
+
+        let full: Value = client
+            .post(format!("{base}/v1/completions"))
+            .json(&json!({
+                "model": "test-model",
+                "prompt": "Hi",
+                "max_tokens": 4,
+                "temperature": 0,
+                "ignore_eos": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(full["choices"][0]["text"], "AAAA");
+        assert_eq!(full["choices"][0]["finish_reason"], "length");
+        assert_eq!(full["usage"]["completion_tokens"], 4);
     }
 }
