@@ -390,7 +390,7 @@ async fn generate(args: GenerateArgs) -> anyhow::Result<()> {
         },
     )?;
     let mut submission = engine
-        .submit(tokens, sampling, args.max_tokens, Vec::new())
+        .submit(tokens, sampling, args.max_tokens, Vec::new(), false)
         .map_err(|_| anyhow::anyhow!("engine rejected the prompt"))?;
     let started = std::time::Instant::now();
     let mut text = String::new();

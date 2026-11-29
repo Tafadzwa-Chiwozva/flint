@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: OpenSSL headers
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev shellcheck python3 python3-venv
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt, clippy
@@ -22,6 +22,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --all-targets
+      - name: Benchmark harness
+        run: |
+          shellcheck scripts/bench_compare.sh
+          python3 scripts/bench_summarize.py --self-test
+          python3 -m venv /tmp/flint-chart
+          /tmp/flint-chart/bin/pip install matplotlib
+          /tmp/flint-chart/bin/python scripts/bench_charts.py --self-test
 
   # Compiles the CUDA feature and runs every test that does not need a GPU.
   # Ignored GPU-vs-CPU tests stay skipped. nvcc produces PTX; nothing is launched.

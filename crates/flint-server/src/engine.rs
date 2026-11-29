@@ -68,6 +68,8 @@ struct Command {
     sampling: SamplingParams,
     max_tokens: usize,
     stop: Vec<String>,
+    /// When set, an eos id is an ordinary token and generation stops at `max_tokens`.
+    ignore_eos: bool,
     cancel: Arc<AtomicBool>,
     events: UnboundedSender<EngineEvent>,
 }
@@ -83,6 +85,7 @@ struct Live {
     prompt_len: usize,
     completion_tokens: usize,
     max_tokens: usize,
+    ignore_eos: bool,
     /// Present when the engine was started with a draft model.
     spec: Option<SpeculativeStats>,
 }
@@ -533,6 +536,7 @@ impl EngineHandle {
         sampling: SamplingParams,
         max_tokens: usize,
         stop: Vec<String>,
+        ignore_eos: bool,
     ) -> Result<Submission, SubmitError> {
         let (events_tx, events) = unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -541,6 +545,7 @@ impl EngineHandle {
             sampling,
             max_tokens,
             stop,
+            ignore_eos,
             cancel: Arc::clone(&cancel),
             events: events_tx,
         };
@@ -1404,6 +1409,7 @@ fn accept(
                     prompt_len,
                     completion_tokens: 0,
                     max_tokens,
+                    ignore_eos: command.ignore_eos,
                     spec: track_spec.then(SpeculativeStats::default),
                 },
             );
@@ -1518,7 +1524,9 @@ fn ingest_token(
         return SampleStep::Cancelled;
     }
     req.completion_tokens += 1;
-    if eos.contains(&token) {
+    // Benchmarks set `ignore_eos` so every engine emits the same token count.
+    // The id is then an ordinary sample and the request still stops at `max_tokens`.
+    if !req.ignore_eos && eos.contains(&token) {
         let tail = req.stop.flush();
         return SampleStep::Stopped { tail };
     }
@@ -1754,7 +1762,7 @@ mod tests {
         )
         .unwrap();
         let _first = engine
-            .submit(vec![1, 2], SamplingParams::greedy(), 4, Vec::new())
+            .submit(vec![1, 2], SamplingParams::greedy(), 4, Vec::new(), false)
             .unwrap();
         let start = Instant::now();
         while !gate.entered.load(std::sync::atomic::Ordering::Acquire) {
@@ -1765,7 +1773,7 @@ mod tests {
             std::thread::yield_now();
         }
         let _second = engine
-            .submit(vec![3, 4], SamplingParams::greedy(), 4, Vec::new())
+            .submit(vec![3, 4], SamplingParams::greedy(), 4, Vec::new(), false)
             .unwrap();
         gate.release
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1896,7 +1904,13 @@ mod tests {
         let (engine, thread) =
             spawn(Box::new(model), draft, Arc::new(IdCodec), 48, 4, sched()).unwrap();
         let mut submission = engine
-            .submit(prompt, SamplingParams::greedy(), max_tokens, Vec::new())
+            .submit(
+                prompt,
+                SamplingParams::greedy(),
+                max_tokens,
+                Vec::new(),
+                false,
+            )
             .unwrap();
         let (text, spec) = futures::executor::block_on(async {
             let mut text = String::new();
