@@ -216,16 +216,25 @@ pub async fn run(config: &BenchConfig) -> anyhow::Result<Report> {
     if config.concurrency == 0 || config.requests == 0 {
         anyhow::bail!("concurrency and requests must be at least 1");
     }
-    let client = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .build()
-        .context("build http client")?;
     let url = endpoint_url(&config.url, config.endpoint);
+    // llama.cpp can close keep-alive connections between the warmup wave and
+    // the measured wave ("connection closed before message completed"). Do not
+    // pool idle connections, and use a fresh client for the measured requests.
+    let make_client = || {
+        reqwest::Client::builder()
+            .timeout(config.timeout)
+            .pool_max_idle_per_host(0)
+            .tcp_nodelay(true)
+            .build()
+            .context("build http client")
+    };
     if config.warmup > 0 {
-        collect(&client, &url, config, config.warmup)
+        let warmup_client = make_client()?;
+        collect(&warmup_client, &url, config, config.warmup)
             .await
             .context("warmup")?;
     }
+    let client = make_client()?;
 
     let wall_start = Instant::now();
     let samples = collect(&client, &url, config, config.requests)

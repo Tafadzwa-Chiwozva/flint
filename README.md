@@ -221,7 +221,7 @@ Outputs, all gitignored:
 | `bench-results/compare/logs/` | One server log and one bench log per run |
 | `bench-results/compare/harness.log` | The full script log |
 
-The chart script reads the CSV and exits if the file is missing or still contains placeholder markers. It does not contain benchmark numbers of its own.
+The chart script reads a measured CSV and exits if the file is missing or still contains placeholder markers. It does not contain benchmark numbers of its own. The RTX 4090 run committed in this repo is `bench-results/4090/summary.csv`; the charts in `docs/charts/` were drawn from that file.
 
 ```bash
 python3 scripts/bench_summarize.py --self-test
@@ -234,34 +234,67 @@ INT8 here is Flint's per-channel weight-only format. vLLM is measured in bf16. l
 
 ## Results
 
-### Flint on an RTX 4090
+### Flint on an RTX 4090, before this comparison
 
-These are Flint-only measurements from the Phase 2 and Phase 3 GPU runs. Qwen2.5-0.5B-Instruct, greedy decoding. They are not a comparison against vLLM or llama.cpp. The INT8 row is from before the concurrency-32 matmul fix in PR #7, so that row has no concurrency-32 figure.
+These are Flint-only measurements from the Phase 2 and Phase 3 GPU runs. Qwen2.5-0.5B-Instruct, greedy decoding. They are not a comparison against vLLM or llama.cpp. The INT8 concurrency-32 cell is the pre-PR #7 collapse: 195 tok/s and TTFT p50 1392 ms. The head-to-head section is the run after that fix.
 
 | Build | c=1 tok/s | c=8 tok/s | c=32 tok/s |
 | --- | ---: | ---: | ---: |
 | f32 baseline | 61.85 | 226.8 | 330.1 |
 | bf16 + CUDA graphs | 232.49 | 357.60 | 426.89 |
-| INT8 + CUDA graphs, before the PR #7 c=32 fix | 274.12 | 431.33 | — |
+| INT8 + CUDA graphs, before the PR #7 c=32 fix | 274.12 | 431.33 | 195 |
 | Speculative decoding, 0.5B draft into the same 0.5B target | 91.9% acceptance, 3.57 accepted tokens per step | | |
 
 ### Head to head
 
-This table is filled from `bench-results/compare/summary.md` after `scripts/bench_compare.sh` on a 4090. The cells below are placeholders. Do not replace them with guessed numbers. Copy the generated summary, and commit the PNGs from `bench-results/compare/charts/` in a follow-up.
+`scripts/bench_compare.sh` on one RTX 4090, commit `75ae284`. NVIDIA driver CUDA 13.2. vLLM 0.34.0, llama.cpp v1.0.0. Four prompts, `/v1/completions`, `max_tokens` 64, temperature 0, `ignore_eos`, concurrency 1, 8, and 32. The full-precision file is `bench-results/4090/summary.csv`. The `report` column in that CSV points at raw JSON on the pod; those files are not in the repo. Charts were produced by `scripts/bench_charts.py` from the CSV.
 
-| Engine | Config | c=1 tok/s | c=8 tok/s | c=32 tok/s | TTFT p50 | TTFT p99 | ITL p50 | E2E p50 | peak VRAM |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Flint | 0.5B bf16 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| Flint | 0.5B int8 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| Flint | 3B bf16 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| Flint | 3B bf16, 0.5B int8 draft | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| vLLM | 0.5B bf16 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| vLLM | 3B bf16 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| llama.cpp | 0.5B Q8_0 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| llama.cpp | 0.5B f16 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
-| llama.cpp | 3B Q8_0 | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ |
+INT8 is Flint's per-channel weight-only format. vLLM is bf16. llama.cpp Q8_0 is the closest GGUF, and it is not the same quantization. Peak VRAM is the highest `nvidia-smi` sample during that concurrency.
 
-Throughput, TTFT, and the speculative speedup charts are produced by `scripts/bench_charts.py` from that CSV. They are not checked in until a real run writes them.
+| engine | config | conc | tok/s | TTFT p50 ms | TTFT p99 ms | ITL p50 ms | E2E p50 ms | peak VRAM MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| flint | 0.5b-bf16 | 1 | 367.87 | 3.2 | 3.6 | 2.7 | 174.5 | 1666 |
+| flint | 0.5b-bf16 | 8 | 1639.91 | 7.9 | 9.9 | 4.8 | 310.7 | 1666 |
+| flint | 0.5b-bf16 | 32 | 3089.92 | 18.3 | 20.4 | 10.0 | 660.3 | 1670 |
+| flint | 0.5b-int8 | 1 | 415.47 | 3.3 | 3.9 | 2.4 | 154.3 | 1372 |
+| flint | 0.5b-int8 | 8 | 1415.91 | 27.4 | 30.8 | 5.3 | 360.5 | 1404 |
+| flint | 0.5b-int8 | 32 | 1202.85 | 106.7 | 108.4 | 25.2 | 1699.7 | 1408 |
+| flint | 3b-bf16 | 1 | 111.48 | 10.8 | 11.2 | 9.0 | 574.8 | 7768 |
+| flint | 3b-bf16 | 8 | 413.97 | 23.1 | 26.9 | 13.7 | 1621.0 | 7716 |
+| flint | 3b-bf16 | 32 | 1895.73 | 34.7 | 36.6 | 16.5 | 1078.0 | 7722 |
+| flint | 3b-bf16-spec | 1 | 108.53 | 31.0 | 31.9 | 0.0 | 583.1 | 8330 |
+| flint | 3b-bf16-spec | 8 | 558.15 | 31.1 | 45.9 | 14.1 | 903.4 | 8334 |
+| flint | 3b-bf16-spec | 32 | 936.19 | 68.1 | 69.7 | 33.2 | 2183.6 | 8336 |
+| llamacpp | 0.5b-f16 | 1 | 498.63 | 5.5 | 10.8 | 1.9 | 127.4 | 1634 |
+| llamacpp | 0.5b-f16 | 8 | 1774.89 | 22.9 | 28.2 | 4.0 | 291.4 | 1650 |
+| llamacpp | 0.5b-f16 | 32 | 2354.64 | 91.1 | 96.8 | 11.6 | 866.2 | 1662 |
+| llamacpp | 0.5b-q8_0 | 1 | 620.27 | 5.5 | 6.5 | 1.5 | 103.7 | 1192 |
+| llamacpp | 0.5b-q8_0 | 8 | 1900.33 | 43.5 | 49.8 | 3.4 | 268.7 | 1196 |
+| llamacpp | 0.5b-q8_0 | 32 | 2324.88 | 123.7 | 129.7 | 11.6 | 877.0 | 1202 |
+| llamacpp | 3b-q8_0 | 1 | 200.94 | 10.4 | 11.8 | 4.8 | 318.7 | 4252 |
+| llamacpp | 3b-q8_0 | 8 | 1002.42 | 38.9 | 47.0 | 7.2 | 510.9 | 4256 |
+| llamacpp | 3b-q8_0 | 32 | 1714.46 | 120.1 | 125.3 | 16.6 | 1190.8 | 4262 |
+| vllm | 0.5b-bf16 | 1 | 527.75 | 10.3 | 10.9 | 1.8 | 121.2 | 21788 |
+| vllm | 0.5b-bf16 | 8 | 3480.55 | 21.7 | 21.9 | 2.0 | 146.1 | 21788 |
+| vllm | 0.5b-bf16 | 32 | 10830.02 | 51.3 | 53.3 | 2.1 | 184.6 | 21790 |
+| vllm | 3b-bf16 | 1 | 130.28 | 14.9 | 24.0 | 7.5 | 489.8 | 21690 |
+| vllm | 3b-bf16 | 8 | 885.33 | 32.7 | 33.3 | 8.6 | 577.6 | 21690 |
+| vllm | 3b-bf16 | 32 | 3326.60 | 83.7 | 86.2 | 8.4 | 606.8 | 21696 |
+
+![Throughput by concurrency](docs/charts/throughput.png)
+
+![Time to first token, p50](docs/charts/ttft.png)
+
+![Config named 3b-bf16-spec divided by 3b-bf16](docs/charts/speculative_speedup.png)
+
+The third chart is the summary's ratio of the `3b-bf16-spec` rows to the `3b-bf16` rows. Only concurrency 1 is a speculative comparison. Concurrency 8 and 32 still have the draft loaded, and the scheduler uses the batched forward, so those bars are not a speculative speedup.
+
+**Takeaways**
+
+- Flint 0.5B bf16 peaks at 1670 MiB, about 1.7 GB, and at concurrency 32 it does 3089.92 tok/s. llama.cpp on the same model does 2354.64 (f16) and 2324.88 (Q8_0). Flint 3B bf16 does 1895.73 tok/s in 7722 MiB against llama.cpp 3B Q8_0 at 1714.46 tok/s in 4262 MiB. vLLM leads once the batch is wide, 10830.02 tok/s on 0.5B and 3326.60 on 3B, and it reserves about 21.8 GB (21788–21790 MiB on 0.5B, 21690–21696 MiB on 3B).
+- llama.cpp leads single-stream. Q8_0 is 620.27 tok/s on 0.5B and 200.94 on 3B. vLLM is next at 527.75 and 130.28. Flint bf16 is 367.87 and 111.48.
+- PR #7 fixed the INT8 concurrency-32 collapse. That build did 195 tok/s with TTFT p50 1392 ms. This run does 1202.85 tok/s with TTFT p50 106.7 ms. INT8 still trails bf16 at a wide batch: 1202.85 against 3089.92 tok/s, and TTFT p50 106.7 ms against 18.3 ms. At concurrency 1, INT8 is ahead of Flint bf16 (415.47 vs 367.87) and uses 1372 MiB instead of 1666. Wider INT8 batches are the follow-up, called out under Limits.
+- Speculative decoding on the 3B target is not a win yet. Acceptance on this run was 41%. Concurrency 1, the only step that actually speculates, is 108.53 tok/s against 111.48 without the draft, 0.97x, and TTFT p50 moves from 10.8 ms to 31.0 ms. A 0.5B draft does not predict a 3B target often enough to pay for the extra forward. The summary also prints 1.35x at concurrency 8 and 0.49x at concurrency 32. Those rows are not a speculative result: a multi-sequence step keeps the batched forward. The same-model 0.5B draft into a 0.5B target, from the earlier Flint-only run, was a different setup (91.9% acceptance, 3.57 accepted tokens per step).
 
 ### CPU reference
 
@@ -295,7 +328,9 @@ cargo test -p flint-core --features cuda -- --ignored
 - Block refcounts and copy-on-write are ready for prefix sharing. The scheduler does not use them yet.
 - There is no 4-bit matmul. Prefill attention is a causal walk over the block table, not a fused flash kernel.
 - The host `PagedKvCache` is still allocated beside the device cache. The GPU model does not read it.
-- The cross-engine table above is empty until the harness is run on a GPU. The script refuses to invent those cells, and the chart script refuses to plot a file that still says `_pending_`.
+- INT8 is faster than bf16 at concurrency 1 on the 0.5B model and slower once the batch is wide. The c=32 INT8 matmul is the known follow-up. The pre-PR #7 collapse (195 tok/s, TTFT p50 1392 ms) is gone; the 4090 run below is 1202.85 tok/s and TTFT p50 106.7 ms, against 3089.92 tok/s and 18.3 ms for bf16.
+- Speculative decoding runs only on a single-sequence step. On the 3B target with a 0.5B draft it is not a win yet: 41% acceptance and 0.97x at concurrency 1. Concurrency 8 and 32 keep the batched forward, so those rows are not a speculative result.
+- The chart script refuses to plot a file that still says `_pending_`. The numbers in the head-to-head section are the measured CSV, not estimates.
 
 ## Development
 

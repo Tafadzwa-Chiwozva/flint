@@ -17,6 +17,15 @@
 
 set -euo pipefail
 
+# Do not source /etc/rp_environment. RunPod writes NVIDIA_VISIBLE_DEVICES=void
+# in that file, which hides every GPU from CUDA. A login shell may already
+# have exported it; drop only that sentinel and leave a real device list alone.
+case "${NVIDIA_VISIBLE_DEVICES:-}" in
+  void | VOID | Void)
+    unset NVIDIA_VISIBLE_DEVICES
+    ;;
+esac
+
 usage() {
   cat <<'EOF'
 Usage: bash scripts/bench_compare.sh
@@ -541,8 +550,12 @@ run_vllm() {
   else
     die "this vLLM build has no --generation-config; the checkpoint sampling defaults would change the run"
   fi
-  if vllm_has "--no-enable-prefix-caching"; then
+  if vllm_has "--disable-prefix-caching"; then
+    args+=(--disable-prefix-caching)
+  elif vllm_has "--no-enable-prefix-caching"; then
     args+=(--no-enable-prefix-caching)
+  else
+    echo "WARN: this vLLM build has no flag to disable prefix caching"
   fi
   if vllm_has "--max-num-batched-tokens"; then
     args+=(--max-num-batched-tokens 4096)
@@ -574,6 +587,13 @@ run_llama() {
   local gguf="$3"
   local quant="$4"
   local log="${OUT}/logs/llamacpp-${config}.log"
+  local http_threads=1
+  local c
+  for c in "${CONCURRENCIES[@]}"; do
+    if [[ "$c" -gt "$http_threads" ]]; then
+      http_threads="$c"
+    fi
+  done
   local -a args=(
     "$LLAMA_SERVER"
     -m "$gguf"
@@ -585,6 +605,20 @@ run_llama() {
     -b 2048
     --alias "$model_id"
   )
+  # The layer-offload line is verbose. Pass one documented flag, preferring
+  # the short form this harness was run with on llama.cpp v1.0.0.
+  if llama_has "-lv"; then
+    args+=(-lv 4)
+  elif llama_has "--log-verbosity"; then
+    args+=(--log-verbosity 4)
+  elif llama_has "--verbosity"; then
+    args+=(--verbosity 4)
+  else
+    echo "WARN: llama-server has no -lv, --log-verbosity, or --verbosity; the offload check may not see a log line"
+  fi
+  if llama_has "--threads-http"; then
+    args+=(--threads-http "$http_threads")
+  fi
   if llama_has "--flash-attn"; then
     args+=(--flash-attn on)
   else
@@ -610,7 +644,13 @@ load_vllm_help() {
   if [[ -n "$VLLM_HELP" ]]; then
     return 0
   fi
-  VLLM_HELP="$("${VENV}/bin/vllm" serve --help 2>&1 || true)"
+  # vLLM 0.34 prints a group index for `--help` and lists flags under
+  # `--help=all`. Older releases reject that form, so fall back to `--help`
+  # when the long output does not mention a flag the server always has.
+  VLLM_HELP="$("${VENV}/bin/vllm" serve --help=all 2>&1 || true)"
+  if ! grep -q -F -- "--port" <<<"$VLLM_HELP"; then
+    VLLM_HELP="$("${VENV}/bin/vllm" serve --help 2>&1 || true)"
+  fi
   [[ -n "$VLLM_HELP" ]] || die "vllm serve --help produced no output"
 }
 
@@ -778,8 +818,10 @@ apt_setup() {
   "${APT[@]}" update || die "apt-get update failed"
   "${APT[@]}" install -y \
     build-essential pkg-config libssl-dev curl ca-certificates \
-    python3 python3-venv python3-pip cmake git \
+    python3 python3-venv python3-pip cmake git ninja-build \
     || die "apt-get install failed"
+  python3 -m venv --help >/dev/null 2>&1 || die "python3-venv is not usable after apt install"
+  command -v ninja >/dev/null 2>&1 || die "ninja-build did not provide a ninja binary"
 }
 
 ensure_nvcc() {
@@ -877,6 +919,13 @@ ensure_vllm() {
     || die "vLLM failed to import after install"
 }
 
+llama_cmake_has() {
+  local name="$1"
+  grep -Rqs -F --exclude-dir=.git --exclude-dir=build \
+    --include='CMakeLists.txt' --include='*.cmake' \
+    "$name" "$LLAMA_DIR"
+}
+
 ensure_llama() {
   command -v cmake >/dev/null 2>&1 || die "cmake is required to build llama.cpp"
   command -v nvcc >/dev/null 2>&1 || die "nvcc is required to build llama.cpp with CUDA"
@@ -889,11 +938,28 @@ ensure_llama() {
   cap="$(nvidia-smi -i "$GPU_INDEX" --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' .')"
   [[ -n "$cap" ]] || die "could not read the GPU compute capability"
   if [[ ! -x "$LLAMA_SERVER" ]]; then
-    cmake -S "$LLAMA_DIR" -B "${LLAMA_DIR}/build" \
-      -DGGML_CUDA=ON \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CUDA_ARCHITECTURES="$cap" \
-      || die "llama.cpp configure failed"
+    # A failed configure (the prebuilt web UI is the usual one) leaves a cache
+    # that the next configure must not reuse.
+    rm -rf "${LLAMA_DIR}/build"
+    local -a cmake_args=(-S "$LLAMA_DIR" -B "${LLAMA_DIR}/build")
+    if command -v ninja >/dev/null 2>&1; then
+      cmake_args+=(-G Ninja)
+    fi
+    cmake_args+=(
+      -DGGML_CUDA=ON
+      -DCMAKE_BUILD_TYPE=Release
+      -DCMAKE_CUDA_ARCHITECTURES="$cap"
+    )
+    # v1.0.0 defaults LLAMA_USE_PREBUILT_UI=ON. That download fails
+    # ui_validate_assets. The benchmark only needs the HTTP API, so turn the
+    # UI off when this checkout actually defines the option.
+    if llama_cmake_has "LLAMA_BUILD_UI"; then
+      cmake_args+=(-DLLAMA_BUILD_UI=OFF)
+    fi
+    if llama_cmake_has "LLAMA_USE_PREBUILT_UI"; then
+      cmake_args+=(-DLLAMA_USE_PREBUILT_UI=OFF)
+    fi
+    cmake "${cmake_args[@]}" || die "llama.cpp configure failed"
     cmake --build "${LLAMA_DIR}/build" --config Release -j "$(nproc)" --target llama-server \
       || die "llama.cpp CUDA build failed"
   fi
@@ -1007,6 +1073,9 @@ echo "Expected runtime on a fresh RTX 4090 pod: about 35 to 45 minutes."
 echo "Output: ${OUT}"
 
 apt_setup
+# Install matplotlib before downloads and builds. The EXIT trap charts whatever
+# runs.jsonl already contains, including when a later step fails.
+ensure_matplotlib
 ensure_nvcc
 ensure_rust
 SERVER_MAX_NEW="$MAX_TOKENS"
@@ -1033,7 +1102,6 @@ fi
 if ! skip_engine llamacpp; then
   ensure_llama
 fi
-ensure_matplotlib
 write_meta
 
 export VLLM_NO_USAGE_STATS=1

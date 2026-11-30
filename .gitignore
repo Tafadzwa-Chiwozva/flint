@@ -16,9 +16,11 @@ __pycache__/
 # llama.cpp checkout and other local toolchains
 /third_party
 
-# Bench outputs
+# Bench outputs. compare/ is a local run. 4090/ is the committed RTX 4090 result.
 /results
-/bench-results
+/bench-results/*
+!/bench-results/4090/
+!/bench-results/4090/**
 
 # Editor / OS
 .DS_Store
